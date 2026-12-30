@@ -118,13 +118,19 @@ impl DocRunner {
         docs: Vec<Document>,
     ) -> Result<Vec<Document>, DocEtlError> {
         let mut groups: HashMap<String, Vec<Document>> = HashMap::new();
-        for doc in docs {
-            let key = doc
-                .get(reduce_key)
-                .and_then(Value::as_str)
-                .unwrap_or("_default")
-                .to_string();
-            groups.entry(key).or_default().push(doc);
+        if reduce_key == "_all" {
+            if !docs.is_empty() {
+                groups.insert("_all".to_string(), docs);
+            }
+        } else {
+            for doc in docs {
+                let key = doc
+                    .get(reduce_key)
+                    .and_then(Value::as_str)
+                    .unwrap_or("_default")
+                    .to_string();
+                groups.entry(key).or_default().push(doc);
+            }
         }
 
         let mut out = Vec::with_capacity(groups.len());
@@ -224,6 +230,20 @@ fn exec_split(
     Ok(out)
 }
 
+fn same_document(prev: &Document, cur: &Document) -> bool {
+    if cur.get("_chunk_id").and_then(Value::as_u64) == Some(0) {
+        return false;
+    }
+    for key in ["document_id", "id"] {
+        match (prev.get(key), cur.get(key)) {
+            (Some(a), Some(b)) if a != b => return false,
+            (Some(_), None) | (None, Some(_)) => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
 fn exec_gather(
     content_key: &str,
     peripheral_chars: usize,
@@ -240,8 +260,12 @@ fn exec_gather(
         })
         .collect();
 
+    let same_as_prev: Vec<bool> = (0..docs.len())
+        .map(|i| i > 0 && same_document(&docs[i - 1], &docs[i]))
+        .collect();
+
     for (i, doc) in docs.iter_mut().enumerate() {
-        if i > 0 {
+        if same_as_prev[i] {
             if let (Some(prev), Some(Value::String(cur))) =
                 (&prev_tails[i - 1], doc.get_mut(content_key))
             {
@@ -332,5 +356,62 @@ operations:
             opt.operations[1].kind,
             OperationKind::Gather { .. }
         ));
+    }
+
+    #[test]
+    fn gather_does_not_merge_chunks_across_documents() {
+        let docs: Vec<Document> = vec![
+            serde_json::from_str(r#"{"id": 1, "text": "aaaaabbbbb"}"#).expect("doc1"),
+            serde_json::from_str(r#"{"id": 2, "text": "cccccddddd"}"#).expect("doc2"),
+        ];
+        let split = exec_split("text", 5, 0, docs).expect("split");
+        assert_eq!(split.len(), 4);
+
+        let gathered = exec_gather("text", 3, split);
+        assert_eq!(
+            gathered[0].get("text").and_then(Value::as_str),
+            Some("aaaaa")
+        );
+        assert_eq!(
+            gathered[1].get("text").and_then(Value::as_str),
+            Some("[prev context: aaa]\nbbbbb")
+        );
+        // First chunk of doc 2 must not inherit context from doc 1.
+        assert_eq!(
+            gathered[2].get("text").and_then(Value::as_str),
+            Some("ccccc")
+        );
+        assert_eq!(
+            gathered[3].get("text").and_then(Value::as_str),
+            Some("[prev context: ccc]\nddddd")
+        );
+
+        // Missing document_id on a chunk must not merge with the previous document.
+        let mixed: Vec<Document> = vec![
+            serde_json::from_str(r#"{"document_id": "d1", "text": "first"}"#).expect("m1"),
+            serde_json::from_str(r#"{"text": "orphan"}"#).expect("m2"),
+        ];
+        let mixed_out = exec_gather("text", 3, mixed);
+        assert_eq!(
+            mixed_out[1].get("text").and_then(Value::as_str),
+            Some("orphan")
+        );
+    }
+
+    #[tokio::test]
+    async fn reduce_all_groups_all_documents_under_all_key() {
+        let spec = PipelineSpec::from_yaml(
+            "name: all_reduce\noperations:\n  - name: agg\n    type: reduce\n    reduce_key: _all\n    prompt: Summarize\n",
+        )
+        .expect("yaml");
+        let docs: Vec<Document> = vec![
+            serde_json::from_str(r#"{"id": 1, "text": "one"}"#).expect("d1"),
+            serde_json::from_str(r#"{"id": 2, "text": "two"}"#).expect("d2"),
+        ];
+        let runner = DocRunner::new(Arc::new(MockDocLlm));
+        let out = runner.run(&spec, docs).await.expect("run");
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].get("_all").and_then(Value::as_str), Some("_all"));
+        assert_eq!(out[0].get("count").and_then(Value::as_u64), Some(2));
     }
 }
